@@ -1,0 +1,4 @@
+# Legacy credentials must never be committed.
+acsu.conf
+.acsupw
+__pycache__/

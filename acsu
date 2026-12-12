@@ -1,84 +1,117 @@
 #!/bin/bash
 
+# Never include credentials in shell tracing, including when invoked with bash -x.
+set +x
+set -o pipefail
 
-function error () {
-    echo -e "$1"
-    usage
+readonly KEYCHAIN_SERVICE='com.github.yoidea.acsulogin'
+readonly KEYCHAIN_ACCOUNT='default'
+
+error() {
+    printf '%s\n' "$1" >&2
     exit 1
 }
 
-
-function usage () {
-    echo -e "使用法:"
-    echo -e "    \033[1;32macsu\033[0;39m       ... ACSUログイン(省略形)"
-    echo -e "    \033[1;32macsu init\033[0;39m  ... 初期設定"
-    echo -e "    \033[1;32macsu login\033[0;39m ... ACSUログイン"
-    echo -e "    \033[1;32macsu reset\033[0;39m ... 設定リセット"
+usage() {
+    printf '%s\n' \
+        '使用法:' \
+        '    acsu        ... ACSUログイン(省略形)' \
+        '    acsu init   ... Keychainに認証情報を保存・更新' \
+        '    acsu login  ... ACSUログイン' \
+        '    acsu reset  ... Keychainから認証情報を削除' \
+        '    acsu --help ... ヘルプを表示'
 }
 
-
-function show () {
-    pw=`openssl enc -d -aes-256-cbc -in ./.acsupw -k ${key}`
-    param=`curl --verbose 'https://tool-cloud.ealps.shinshu-u.ac.jp/eALPS-Portal/' \
-    --data 'j_username=${uid}&password=${pw}' \
-    2>&1 | grep -o ";jsessionid=.*?0"`
-    open "https://tool-cloud.ealps.shinshu-u.ac.jp/eALPS-Portal/${param}"
+show() {
+    local uid="$1" pw="$2" response param
+    response=$(printf '%s' "$pw" | curl --silent --show-error --fail --include \
+        'https://tool-cloud.ealps.shinshu-u.ac.jp/eALPS-Portal/' \
+        --data-urlencode "j_username=${uid}" \
+        --data-urlencode 'password@-') || error 'eALPSへの通信に失敗しました'
+    param=$(printf '%s\n' "$response" | grep -o ';jsessionid=.*?0') \
+        || error 'eALPSのセッションを取得できませんでした'
+    open "https://tool-cloud.ealps.shinshu-u.ac.jp/eALPS-Portal/${param}" \
+        || error 'ブラウザを開けませんでした'
 }
 
+login() {
+    local record pattern uid_encoded pw_encoded uid pw response status
+    record=$(security find-generic-password \
+        -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" -w) \
+        || error 'Keychainの認証情報を取得できません。「acsu init」で設定し、Keychainへのアクセスを許可してください'
 
-function login () {
-    if [ ! -e ./acsu.conf ]; then
-        error "「\033[1;32macsu init\033[0;39m」を実行して初期設定をしてください"
-    fi
-    source ./acsu.conf
-    pw=`openssl enc -d -aes-256-cbc -in ./.acsupw -k ${key}`
-    status=`curl "https://login.shinshu-u.ac.jp/cgi-bin/Login.cgi" \
-    --data "uid=${uid}&pwd=${pw}" \
-    | grep Login`
-    test "${status}" = "Login Success"
-    if [ $? = "0" ]; then
-        echo -e "\033[1;34mログイン成功\033[0;39m"
-        show
-    else
-        error "\033[1;31mログイン失敗\033[0;39m"
-    fi
+    # security -w can render non-ASCII password data as hex. Store an ASCII,
+    # versioned record so Unicode and punctuation round-trip without parsing
+    # Keychain metadata or sourcing a configuration file.
+    pattern='^v1:([A-Za-z0-9+/]+={0,2}):([A-Za-z0-9+/]+={0,2})$'
+    [[ $record =~ $pattern ]] || error 'Keychainの認証情報の形式が不正です。「acsu init」で再設定してください'
+    uid_encoded=${BASH_REMATCH[1]}
+    pw_encoded=${BASH_REMATCH[2]}
+    uid=$(printf '%s' "$uid_encoded" | base64 -D) \
+        || error 'KeychainのIDを読み込めませんでした'
+    pw=$(printf '%s' "$pw_encoded" | base64 -D) \
+        || error 'Keychainのパスワードを読み込めませんでした'
+    [[ -n $uid && -n $pw ]] || error 'Keychainの認証情報が空です。「acsu init」で再設定してください'
+
+    # Read the password from stdin, keeping it out of curl's process arguments.
+    response=$(printf '%s' "$pw" | curl --silent --show-error --fail \
+        'https://login.shinshu-u.ac.jp/cgi-bin/Login.cgi' \
+        --data-urlencode "uid=${uid}" \
+        --data-urlencode 'pwd@-') || error 'ACSUへの通信に失敗しました'
+    status=$(printf '%s\n' "$response" | grep Login)
+    [[ $status == 'Login Success' ]] || error 'ログイン失敗'
+    printf '%s\n' 'ログイン成功'
+    show "$uid" "$pw"
 }
 
+init() {
+    local uid pw uid_encoded pw_encoded record keychain_command read_status
+    printf 'ログインID: '
+    IFS= read -r uid || error 'IDの入力を中止しました'
+    [[ -n $uid ]] || error 'IDを入力してください'
+    printf 'パスワード: '
+    IFS= read -r -s pw
+    read_status=$?
+    printf '\n'
+    [[ $read_status == 0 ]] || error 'パスワードの入力を中止しました'
+    [[ -n $pw ]] || error 'パスワードを入力してください'
 
-function init () {
-    if [ -e ./acsu.conf ]; then
-        error "「\033[1;32macsu reset\033[0;39m」を実行して設定をリセットしてください"
-    fi
-    echo -n "学籍番号: "
-    read uid
-    echo "uid='${uid}'" > ./acsu.conf
-    echo -n "パスワード: "
-    read -s pw
-    key=`openssl rand -base64 6`
-    echo "key='${key}'" >> ./acsu.conf
-    echo ${pw} \
-    | openssl aes-256-cbc -e -out ./.acsupw -pass pass:${key}
-    echo -e "\n\033[1;34m初期設定が完了しました\033[0;39m"
+    uid_encoded=$(printf '%s' "$uid" | base64 | tr -d '\n') \
+        || error 'IDの変換に失敗しました'
+    pw_encoded=$(printf '%s' "$pw" | base64 | tr -d '\n') \
+        || error 'パスワードの変換に失敗しました'
+    record="v1:${uid_encoded}:${pw_encoded}"
+    # Only fixed tokens and Base64 data enter security's command parser. Passing
+    # this single command on stdin avoids both quoting injection and secret argv.
+    keychain_command="add-generic-password -U -s $KEYCHAIN_SERVICE -a $KEYCHAIN_ACCOUNT -l ACSU -w $record"
+    # security's interactive input buffer is 4096 bytes. Reject oversized input
+    # instead of letting it truncate a credential or split it into commands.
+    (( ${#keychain_command} < 4000 )) || error 'IDまたはパスワードが長すぎます'
+    printf '%s\n' "$keychain_command" | security -q -i >/dev/null \
+        || error 'Keychainへの保存に失敗しました'
+    printf '%s\n' '初期設定が完了しました'
 }
 
-
-function reset () {
-    echo "設定をリセットしますか? [Y/n]"
-    read ans
-    case $ans in
-        "" | "Y" | "y" | "yes" | "Yes" | "YES" ) ;;
-        * ) exit 1;;
+reset() {
+    local ans status
+    printf 'Keychainの認証情報を削除しますか? [y/N] '
+    IFS= read -r ans || return 1
+    case "$ans" in
+        Y | y | yes | Yes | YES) ;;
+        *) return 1 ;;
     esac
-    rm -f ./.acsupw
-    rm -f ./acsu.conf
-    echo -e "\033[1;34mリセット完了しました\033[0;39m"
+    security delete-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" 2>/dev/null
+    status=$?
+    # 44 is errSecItemNotFound. Reset is also successful if already unconfigured.
+    [[ $status == 0 || $status == 44 ]] || error 'Keychainからの削除に失敗しました'
+    printf '%s\n' 'リセット完了しました'
 }
 
-
-cd `dirname $0`
-case $1 in
-    init ) init ;;
-    login ) login ;;
-    reset ) reset ;;
-    * ) login ;;
+[[ $# -le 1 ]] || { usage >&2; exit 1; }
+case "${1:-login}" in
+    init) init ;;
+    login) login ;;
+    reset) reset ;;
+    help | --help | -h) usage ;;
+    *) usage >&2; exit 1 ;;
 esac
